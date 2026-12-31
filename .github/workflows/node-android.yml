@@ -162,34 +162,71 @@ jobs:
           major_match = re.search(r'v?(\d+)', version_choice)
           major = major_match.group(1) if major_match else '26'
 
-          if channel == "prerelease":
-              node_ref = f"v{major}.x"
-              print(f"Selected pre-release development branch: {node_ref}")
-          else:
-              print(f"Resolving latest stable release tag for Node.js v{major}...")
-              cmd = ["git", "ls-remote", "--tags", "--sort=v:refname", "https://github.com/nodejs/node.git", f"v{major}.*"]
+          def branch_exists(branch):
               try:
-                  out = subprocess.check_output(cmd, text=True)
-                  tags = []
-                  for line in out.strip().split("\n"):
-                      if not line:
-                          continue
-                      parts = line.split()
-                      if len(parts) == 2:
-                          ref = parts[1]
-                          if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
-                              tag = ref.replace("refs/tags/", "")
-                              if re.match(rf'^v{major}\.\d+\.\d+$', tag):
-                                  tags.append(tag)
+                  out = subprocess.check_output(
+                      ["git", "ls-remote", "--heads", "https://github.com/nodejs/node.git", branch],
+                      text=True,
+                  )
+                  return bool(out.strip())
+              except Exception:
+                  return False
+
+          def list_matching_tags(pattern):
+              out = subprocess.check_output(
+                  ["git", "ls-remote", "--tags", "--sort=v:refname", "https://github.com/nodejs/node.git", f"v{major}.*"],
+                  text=True,
+              )
+              matched = []
+              for line in out.strip().split("\n"):
+                  if not line:
+                      continue
+                  parts = line.split()
+                  if len(parts) == 2:
+                      ref = parts[1]
+                      if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+                          tag = ref.replace("refs/tags/", "")
+                          if re.match(pattern, tag):
+                              matched.append(tag)
+              return matched
+
+          if channel == "prerelease":
+              candidate_branch = f"v{major}.x"
+              if branch_exists(candidate_branch):
+                  node_ref = candidate_branch
+              else:
+                  try:
+                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
+                  except Exception:
+                      alpha_tags = []
+                  if alpha_tags:
+                      node_ref = alpha_tags[-1]
+                      print(f"::warning::Branch {candidate_branch} not found, using latest prerelease tag {node_ref}")
+                  else:
+                      node_ref = "main"
+                      print(f"::warning::Branch {candidate_branch} not found, falling back to main")
+              print(f"Selected pre-release ref: {node_ref}")
+          else:
+              print(f"Resolving latest release tag for Node.js v{major}...")
+              try:
+                  tags = list_matching_tags(rf'^v{major}\.\d+\.\d+$')
                   if tags:
                       node_ref = tags[-1]
                       print(f"Resolved latest stable tag: {node_ref}")
                   else:
-                      node_ref = f"v{major}.x"
-                      print(f"::warning::No stable tag found for v{major}, falling back to branch {node_ref}")
+                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
+                      if alpha_tags:
+                          node_ref = alpha_tags[-1]
+                          print(f"::warning::No stable tag found for v{major} yet, using latest prerelease tag {node_ref}")
+                      elif branch_exists(f"v{major}.x"):
+                          node_ref = f"v{major}.x"
+                          print(f"::warning::No tags found for v{major}, falling back to branch {node_ref}")
+                      else:
+                          node_ref = "main"
+                          print(f"::warning::No tags or v{major}.x branch found, falling back to main")
               except Exception as e:
-                  print(f"::warning::Failed to query remote tags ({e}), falling back to branch v{major}.x")
-                  node_ref = f"v{major}.x"
+                  node_ref = f"v{major}.x" if branch_exists(f"v{major}.x") else "main"
+                  print(f"::warning::Failed to query remote tags ({e}), falling back to {node_ref}")
 
           clean_name = re.sub(r'^lib', '', lib_name_raw)
           clean_name = re.sub(r'\.so$', '', clean_name)
@@ -261,6 +298,8 @@ jobs:
           echo "CCACHE_MAXSIZE=5G" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESS=1" >> "$GITHUB_ENV"
           echo "CCACHE_COMPRESSLEVEL=1" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - name: Cache ccache & ThinLTO directory
         uses: actions/cache@v6
@@ -286,7 +325,7 @@ jobs:
 
       - name: Install 32-bit multilib (armeabi-v7a only)
         if: matrix.dest_cpu == 'arm'
-        run: sudo apt-get install -y gcc-multilib g++-multilib
+        run: sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib libc6-dev-i386
         # V8 mandates 32-bit host tools when targeting 32-bit arm.
 
       # ---------- 3. Node.js source ----------
@@ -350,7 +389,15 @@ jobs:
 
           version = f"{major}.{minor}.{patch}"
           if is_release != "1":
-              version += "-dev"
+              exact_tag = subprocess.run(
+                  ['git', 'describe', '--tags', '--exact-match', 'HEAD'],
+                  text=True, capture_output=True
+              )
+              tag_str = exact_tag.stdout.strip().lstrip('v') if exact_tag.returncode == 0 else ''
+              if re.fullmatch(rf'{major}\.{minor}\.{patch}-[A-Za-z0-9.]+', tag_str):
+                  version = tag_str
+              else:
+                  version += "-dev"
 
           sha_full = subprocess.check_output(
               ['git', 'rev-parse', 'HEAD'], text=True
@@ -361,7 +408,7 @@ jobs:
           # (optionally -dev), since it flows straight into filenames —
           # never trust an upstream macro format silently enough to skip
           # this before it becomes part of a path GitHub uploads.
-          if not re.fullmatch(r'\d+\.\d+\.\d+(-dev)?', version):
+          if not re.fullmatch(r'\d+\.\d+\.\d+(-[A-Za-z0-9.]+)?', version):
               print(f"::error::resolved version '{version}' failed sanity check")
               raise SystemExit(1)
 
@@ -374,88 +421,6 @@ jobs:
           print(f"Requested ref:     {os.environ.get('NODE_REF', '(unset)')}")
           print(f"Resolved version:  {version}")
           print(f"Commit:            {sha_full}")
-          PYEOF
-
-      # ---------- 3a-2. Patch obfuscated Node.js version branding (node -v & process.nodever) ----------
-      - name: "Patch obfuscated Node.js version branding (node -v & process.nodever)"
-        working-directory: node
-        run: |
-          python3 - <<'PYEOF'
-          import pathlib
-
-          # Branding text & XOR key (0x5a)
-          branding_text = " Build by github.com/Towartz && YouTube @66XZD"
-          xor_key = 0x5a
-
-          # Generate obfuscated byte array so text is never stored in plaintext
-          encoded_bytes = [ord(c) ^ xor_key for c in branding_text]
-          hex_array = ", ".join(f"0x{b:02x}" for b in encoded_bytes)
-
-          # 1. Patch src/node.cc for `node -v` CLI
-          node_cc_path = pathlib.Path('src/node.cc')
-          if not node_cc_path.exists():
-              print("::error::src/node.cc not found")
-              raise SystemExit(1)
-
-          content = node_cc_path.read_text()
-          cpp_lines = [
-              "{",
-              f"      const unsigned char tag_enc[] = {{ {hex_array} }};",
-              "      char tag[sizeof(tag_enc) + 1];",
-              "      for (size_t i = 0; i < sizeof(tag_enc); ++i) {",
-              f"        tag[i] = static_cast<char>(tag_enc[i] ^ 0x{xor_key:02x});",
-              "      }",
-              "      tag[sizeof(tag_enc)] = '\\0';",
-              "      printf(\"%s%s\\n\", NODE_VERSION, tag);",
-              "    }"
-          ]
-          cpp_decode_block = "\n".join(cpp_lines)
-
-          target_stmt = 'printf("%s\\n", NODE_VERSION);'
-          if target_stmt in content:
-              content = content.replace(target_stmt, cpp_decode_block, 1)
-              node_cc_path.write_text(content)
-              print("::notice::Successfully injected obfuscated version printing into src/node.cc")
-          else:
-              print("::warning::Target 'printf(\"%s\\n\", NODE_VERSION);' not found in src/node.cc")
-
-          # 2. Patch src/node_process_object.cc for `process.nodever`
-          proc_obj_path = pathlib.Path('src/node_process_object.cc')
-          if proc_obj_path.exists():
-              content_proc = proc_obj_path.read_text()
-              cpp_proc_lines = [
-                  "  // process.version",
-                  "  READONLY_PROPERTY(",
-                  "      process, \"version\", FIXED_ONE_BYTE_STRING(isolate, NODE_VERSION));",
-                  "",
-                  "  // process.nodever (obfuscated branding)",
-                  "  {",
-                  f"    const unsigned char tag_enc[] = {{ {hex_array} }};",
-                  "    char full_nodever[sizeof(NODE_VERSION) + sizeof(tag_enc) + 1];",
-                  "    snprintf(full_nodever, sizeof(full_nodever), \"%s\", NODE_VERSION);",
-                  "    char* tag_ptr = full_nodever + strlen(NODE_VERSION);",
-                  "    for (size_t i = 0; i < sizeof(tag_enc); ++i) {",
-                  f"      tag_ptr[i] = static_cast<char>(tag_enc[i] ^ 0x{xor_key:02x});",
-                  "    }",
-                  "    tag_ptr[sizeof(tag_enc)] = '\\0';",
-                  "    READONLY_PROPERTY(",
-                  "        process, \"nodever\", OneByteString(isolate, full_nodever));",
-                  "  }"
-              ]
-              cpp_proc_block = "\n".join(cpp_proc_lines)
-              target_proc_stmt = (
-                  "  // process.version\n"
-                  "  READONLY_PROPERTY(\n"
-                  "      process, \"version\", FIXED_ONE_BYTE_STRING(isolate, NODE_VERSION));"
-              )
-              if target_proc_stmt in content_proc:
-                  content_proc = content_proc.replace(target_proc_stmt, cpp_proc_block, 1)
-                  proc_obj_path.write_text(content_proc)
-                  print("::notice::Successfully injected process.nodever into src/node_process_object.cc")
-              else:
-                  print("::warning::Target process.version statement not found in src/node_process_object.cc")
-          else:
-              print("::warning::src/node_process_object.cc not found")
           PYEOF
 
       # ---------- 3b. Patch known Android cross-build issues ----------
@@ -482,6 +447,13 @@ jobs:
                   return
               p.write_text(s.replace(old, new, 1))
               print(f"patched {path}")
+
+          # 32-bit ARM (armeabi-v7a) host-tools compatibility: avoid constexpr
+          # evaluation error on non-constexpr static-const CpuFeatureSet globals
+          # (kArmv6/kArmv7/kArmv8) inside CpuFeaturesFromCompiler().
+          patch('deps/v8/src/codegen/arm/assembler-arm.cc',
+                'static constexpr CpuFeatureSet CpuFeaturesFromCompiler() {',
+                'static CpuFeatureSet CpuFeaturesFromCompiler() {')
 
           patch('deps/v8/src/base/debug/stack_trace_posix.cc',
                 '#include "src/base/build_config.h"\n#include "src/base/free_deleter.h"',
@@ -648,8 +620,17 @@ jobs:
                    'static constexpr int Size(Operand op) {')
           patch(f, 'static consteval int Offset(Operand op) {',
                    'static constexpr int Offset(Operand op) {')
-          patch(f, 'static consteval RegExpBytecodeOperandType Type(Operand op) {',
-                   'static constexpr RegExpBytecodeOperandType Type(Operand op) {')
+          p_re = pathlib.Path(f)
+          if p_re.exists():
+              re_s = p_re.read_text()
+              if 'static consteval RegExpBytecodeOperandType Type(Operand op) {' in re_s:
+                  patch(f, 'static consteval RegExpBytecodeOperandType Type(Operand op) {',
+                           'static constexpr RegExpBytecodeOperandType Type(Operand op) {')
+              elif 'static consteval BytecodeOperandType Type(Operand op) {' in re_s:
+                  patch(f, 'static consteval BytecodeOperandType Type(Operand op) {',
+                           'static constexpr BytecodeOperandType Type(Operand op) {')
+              else:
+                  print(f"::warning::Type(Operand op) consteval not found in {f}")
           PYEOF
 
       - name: "Patch V8: zlib cpu_features (getauxval replacement)"
@@ -831,8 +812,14 @@ jobs:
                 '#error Target architecture arm is only supported on arm, ia32, and x64 host')
           patch('deps/v8/src/common/globals.h',
                 'static_assert((kTaggedSize == 8) == TAGGED_SIZE_8_BYTES);',
-                '// static_assert((kTaggedSize == 8) == TAGGED_SIZE_8_BYTES);')
-          patch('deps/v8/src/builtins/builtins-iterator-inl.h',
+                '#if !defined(__ANDROID__) || !defined(__aarch64__)\n'
+                'static_assert((kTaggedSize == 8) == TAGGED_SIZE_8_BYTES);\n'
+                '#endif')
+          iter_h = pathlib.Path('deps/v8/src/builtins/builtins-iterator-inl.h')
+          if iter_h.exists() and 'else if constexpr (std::is_integral_v<ctype>' in iter_h.read_text():
+              print("builtins-iterator-inl.h: already uses else if constexpr (upstream fix present)")
+          else:
+              patch('deps/v8/src/builtins/builtins-iterator-inl.h',
                 '        } else {                                                            \\\n'
                 '          static_assert(std::numeric_limits<ctype>::max() <=                \\\n'
                 '                        std::numeric_limits<int>::max());                   \\\n'
@@ -903,114 +890,125 @@ jobs:
           assembler_h = pathlib.Path('deps/v8/src/compiler/turboshaft/assembler.h')
           if assembler_h.exists():
               s = assembler_h.read_text()
-
-              # CRTP two-phase lookup fix for Clang C++20:
-              # AssemblerOpInterface<Next> : public Next uses non-dependent member
-              # names from the class body. In C++20, Clang requires these to be
-              # declared before use (phase 1 lookup), even inside late-parsed
-              # member function bodies. We use this-> qualification to make them
-              # dependent (deferred to phase 2).
-              #
-              # 1. matcher_ declaration at line ~5636 is AFTER the constructor
-              # at line ~1549. GCC requires data members referenced in member
-              # initializer lists to be declared BEFORE the constructor (phase 1
-              # lookup). Clang defers lookup. So we move matcher_ before the
-              # constructor and keep the initializer list as-is.
-              s = s.replace(
-                  '  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)\n\n  template <typename... Args>',
-                  '  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)\n\n  OperationMatcher matcher_;\n\n  template <typename... Args>')
-              s = s.replace('  OperationMatcher matcher_;\n};', '};')
-
-              # 2. matcher_ in body getter (this-> is still needed for CRTP)
-              s = s.replace('{ return matcher_; }', '{ return this->matcher_; }')
-
-              # 3. ReduceIfReachable calls — qualify call sites ONLY.
-              # See the step-level comment above for the full history of why
-              # this replaced a blind global str.replace().
-              #
-              # Every real call site in this file is 'ReduceIfReachable' followed
-              # by more identifier characters and eventually '(', e.g.
-              # 'ReduceIfReachableComparison('. Every token-paste occurrence is
-              # 'ReduceIfReachable' followed immediately by '##', e.g.
-              # 'ReduceIfReachable##operation'. The negative lookahead below
-              # excludes exactly the token-paste shape and nothing else.
-              s = re.sub(r'\bReduceIfReachable(?!##)', r'this->ReduceIfReachable', s)
-
-              # 3b. Macro bodies use token-paste: ReduceIfReachable##operation.
-              # The regex above correctly skips these (negative lookahead for ##),
-              # but the EXPANDED macros produce bare names like
-              # ReduceIfReachableWordBinop that the compiler can't find via
-              # unqualified lookup in CRTP. Fix: add this-> to the macro bodies
-              # so expansion produces this->ReduceIfReachableWordBinop(...).
-              # Valid because ## only pastes the two adjacent tokens
-              # (ReduceIfReachable + operation), this-> is before them.
-              s = s.replace('return ReduceIfReachable##', 'return this->ReduceIfReachable##')
-
-              # 4. resolve() calls — only in call contexts, never in function defs
-              s = s.replace('(resolve(', '(this->resolve(')
-              s = s.replace(', resolve(', ', this->resolve(')
-              s = s.replace('return resolve(', 'return this->resolve(')
-              s = s.replace('= resolve(', '= this->resolve(')
-              # 5. Comparison() — single unqualified call in Equal()
-              s = s.replace('return Comparison(', 'return this->Comparison(')
-              # 6. SMI_COMPARISON_OP macro: IntPtrOpName/Int32OpName are macro
-              #    params, not concrete function names. Patch the macro def text.
-              s = s.replace(
-                  '      return IntPtrOpName(l, r);                                           \\',
-                  '      return this->IntPtrOpName(l, r);                                     \\')
-              s = s.replace(
-                  '      return Int32OpName(TruncateWordPtrToWord32(l),                       \\',
-                  '      return this->Int32OpName(TruncateWordPtrToWord32(l),                 \\')
-
-              print(f"patched {assembler_h} (CRTP dependent names)")
-
-              # Comment out the problematic static assertions in SMI_COMPARISON_OP macro.
-              # Use /* */ block comment (NOT // line comment): phase 2 line splicing runs
-              # before phase 3 comment recognition. A '//' comment with trailing '\' would
-              # swallow ALL subsequent spliced lines (return, braces, etc.) via the chain
-              # of backslash continuations. A '/* */' block comment cleanly terminates at
-              # '*/' regardless of splicing, preserving the return statement and braces.
-              old_macro = (
-                  '      static_assert(kTaggedSize == kInt32Size);                            \\\n'
-                  '      static_assert(v8::internal::SmiValuesAre31Bits());                   \\'
+              # Only apply the legacy V8 14.x / Clang 17-18 CRTP rewrite if the
+              # exact unpatched markers still exist. On newer V8 15.x (Node v27)
+              # with NDK r29 (Clang 21), blind regex replacement can corrupt
+              # refactored Turboshaft headers.
+              has_legacy_matcher = (
+                  '  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)\n\n  template <typename... Args>' in s
+                  and '  OperationMatcher matcher_;\n};' in s
               )
-              new_macro = (
-                  '      /* static_assert(kTaggedSize == kInt32Size);                            \\\n'
-                  '      static_assert(v8::internal::SmiValuesAre31Bits());                   */ \\'
-              )
-
-              if old_macro in s:
-                  s = s.replace(old_macro, new_macro, 1)
-                  print("patched assembler.h (SMI_COMPARISON_OP assertions)")
+              if not has_legacy_matcher:
+                  print("::notice::Skipping legacy V8 14.x CRTP rewrite for assembler.h (not present on this V8 version)")
               else:
-                  print("::warning::SMI_COMPARISON_OP assertions not found in assembler.h")
 
-              assembler_h.write_text(s)
+                  # CRTP two-phase lookup fix for Clang C++20:
+                  # AssemblerOpInterface<Next> : public Next uses non-dependent member
+                  # names from the class body. In C++20, Clang requires these to be
+                  # declared before use (phase 1 lookup), even inside late-parsed
+                  # member function bodies. We use this-> qualification to make them
+                  # dependent (deferred to phase 2).
+                  #
+                  # 1. matcher_ declaration at line ~5636 is AFTER the constructor
+                  # at line ~1549. GCC requires data members referenced in member
+                  # initializer lists to be declared BEFORE the constructor (phase 1
+                  # lookup). Clang defers lookup. So we move matcher_ before the
+                  # constructor and keep the initializer list as-is.
+                  s = s.replace(
+                      '  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)\n\n  template <typename... Args>',
+                      '  TURBOSHAFT_REDUCER_BOILERPLATE(AssemblerOpInterface)\n\n  OperationMatcher matcher_;\n\n  template <typename... Args>')
+                  s = s.replace('  OperationMatcher matcher_;\n};', '};')
 
-              # ----- Post-patch syntax sanity checks -----
-              errors = []
-              if 'V<Rep> this->resolve(' in s:
-                  errors.append("resolve() function def mangled")
-              if 'V<Word32> this->Comparison(' in s:
-                  errors.append("Comparison() function def mangled")
-              if 'OpIndex this->ReduceIfReachable' in s:
-                  errors.append("REDUCE_OP macro def mangled")
-              # Catch 'this->' immediately followed by '##' EXCEPT the intentional
-              # macro-body fix: 'return this->ReduceIfReachable##' where ## pastes
-              # ReduceIfReachable+operation and this-> precedes both tokens (valid).
-              broken_pastes = [p for p in re.findall(r'this->\w*##', s)
-                               if 'ReduceIfReachable##' not in p]
-              if broken_pastes:
-                  errors.append(f"token-paste corruption: {broken_pastes}")
-              # NEW: catch accidental double-qualification from re-running logic
-              double_qualified = re.findall(r'this->this->\w+', s)
-              if double_qualified:
-                  errors.append(f"double-qualified names: {double_qualified}")
-              if errors:
-                  for e in errors:
-                      print(f"::warning::PATCH SANITY WARNING: {e}")
-              else:
-                  print("patch syntax sanity check: OK")
+                  # 2. matcher_ in body getter (this-> is still needed for CRTP)
+                  s = s.replace('{ return matcher_; }', '{ return this->matcher_; }')
+
+                  # 3. ReduceIfReachable calls — qualify call sites ONLY.
+                  # See the step-level comment above for the full history of why
+                  # this replaced a blind global str.replace().
+                  #
+                  # Every real call site in this file is 'ReduceIfReachable' followed
+                  # by more identifier characters and eventually '(', e.g.
+                  # 'ReduceIfReachableComparison('. Every token-paste occurrence is
+                  # 'ReduceIfReachable' followed immediately by '##', e.g.
+                  # 'ReduceIfReachable##operation'. The negative lookahead below
+                  # excludes exactly the token-paste shape and nothing else.
+                  s = re.sub(r'\bReduceIfReachable(?!##)', r'this->ReduceIfReachable', s)
+
+                  # 3b. Macro bodies use token-paste: ReduceIfReachable##operation.
+                  # The regex above correctly skips these (negative lookahead for ##),
+                  # but the EXPANDED macros produce bare names like
+                  # ReduceIfReachableWordBinop that the compiler can't find via
+                  # unqualified lookup in CRTP. Fix: add this-> to the macro bodies
+                  # so expansion produces this->ReduceIfReachableWordBinop(...).
+                  # Valid because ## only pastes the two adjacent tokens
+                  # (ReduceIfReachable + operation), this-> is before them.
+                  s = s.replace('return ReduceIfReachable##', 'return this->ReduceIfReachable##')
+
+                  # 4. resolve() calls — only in call contexts, never in function defs
+                  s = s.replace('(resolve(', '(this->resolve(')
+                  s = s.replace(', resolve(', ', this->resolve(')
+                  s = s.replace('return resolve(', 'return this->resolve(')
+                  s = s.replace('= resolve(', '= this->resolve(')
+                  # 5. Comparison() — single unqualified call in Equal()
+                  s = s.replace('return Comparison(', 'return this->Comparison(')
+                  # 6. SMI_COMPARISON_OP macro: IntPtrOpName/Int32OpName are macro
+                  #    params, not concrete function names. Patch the macro def text.
+                  s = s.replace(
+                      '      return IntPtrOpName(l, r);                                           \\',
+                      '      return this->IntPtrOpName(l, r);                                     \\')
+                  s = s.replace(
+                      '      return Int32OpName(TruncateWordPtrToWord32(l),                       \\',
+                      '      return this->Int32OpName(TruncateWordPtrToWord32(l),                 \\')
+
+                  print(f"patched {assembler_h} (CRTP dependent names)")
+
+                  # Comment out the problematic static assertions in SMI_COMPARISON_OP macro.
+                  # Use /* */ block comment (NOT // line comment): phase 2 line splicing runs
+                  # before phase 3 comment recognition. A '//' comment with trailing '\' would
+                  # swallow ALL subsequent spliced lines (return, braces, etc.) via the chain
+                  # of backslash continuations. A '/* */' block comment cleanly terminates at
+                  # '*/' regardless of splicing, preserving the return statement and braces.
+                  old_macro = (
+                      '      static_assert(kTaggedSize == kInt32Size);                            \\\n'
+                      '      static_assert(v8::internal::SmiValuesAre31Bits());                   \\'
+                  )
+                  new_macro = (
+                      '      /* static_assert(kTaggedSize == kInt32Size);                            \\\n'
+                      '      static_assert(v8::internal::SmiValuesAre31Bits());                   */ \\'
+                  )
+
+                  if old_macro in s:
+                      s = s.replace(old_macro, new_macro, 1)
+                      print("patched assembler.h (SMI_COMPARISON_OP assertions)")
+                  else:
+                      print("::warning::SMI_COMPARISON_OP assertions not found in assembler.h")
+
+                  assembler_h.write_text(s)
+
+                  # ----- Post-patch syntax sanity checks -----
+                  errors = []
+                  if 'V<Rep> this->resolve(' in s:
+                      errors.append("resolve() function def mangled")
+                  if 'V<Word32> this->Comparison(' in s:
+                      errors.append("Comparison() function def mangled")
+                  if 'OpIndex this->ReduceIfReachable' in s:
+                      errors.append("REDUCE_OP macro def mangled")
+                  # Catch 'this->' immediately followed by '##' EXCEPT the intentional
+                  # macro-body fix: 'return this->ReduceIfReachable##' where ## pastes
+                  # ReduceIfReachable+operation and this-> precedes both tokens (valid).
+                  broken_pastes = [p for p in re.findall(r'this->\w*##', s)
+                                   if 'ReduceIfReachable##' not in p]
+                  if broken_pastes:
+                      errors.append(f"token-paste corruption: {broken_pastes}")
+                  # NEW: catch accidental double-qualification from re-running logic
+                  double_qualified = re.findall(r'this->this->\w+', s)
+                  if double_qualified:
+                      errors.append(f"double-qualified names: {double_qualified}")
+                  if errors:
+                      for e in errors:
+                          print(f"::warning::PATCH SANITY WARNING: {e}")
+                  else:
+                      print("patch syntax sanity check: OK")
           else:
               print("::warning::assembler.h not found")
           PYEOF
@@ -1069,17 +1067,22 @@ jobs:
               print(f"patched {path}")
               return True
 
-          wrappers_inl = pathlib.Path('deps/v8/src/wasm/wrappers-inl.h')
-          if wrappers_inl.exists():
+          wrappers_candidates = [
+              pathlib.Path('deps/v8/src/wasm/wrappers-inl.h'),
+              pathlib.Path('deps/v8/src/compiler/turboshaft/wasm-wrappers-inl.h'),
+          ]
+          wrappers_inl = next((p for p in wrappers_candidates if p.exists()), None)
+          if wrappers_inl is not None:
               s = wrappers_inl.read_text()
 
               # Ensure <utility> is included for std::declval (don't rely on
               # transitive inclusion via <limits>/other STL headers).
-              incl_anchor = '#include "src/heap/factory-base-inl.h"'
-              if incl_anchor in s and '#include <utility>' not in s:
-                  s = s.replace(incl_anchor,
-                                 '#include <utility>\n\n' + incl_anchor, 1)
-                  print("added #include <utility> to wrappers-inl.h")
+              for incl_anchor in ('#include "src/heap/factory-base-inl.h"', '#include "src/execution/simulator-base.h"'):
+                  if incl_anchor in s and '#include <utility>' not in s:
+                      s = s.replace(incl_anchor,
+                                     '#include <utility>\n\n' + incl_anchor, 1)
+                      print(f"added #include <utility> to {wrappers_inl}")
+                      break
 
               old_check = (
                   '  SBXCHECK_LT(\n'
@@ -1436,7 +1439,7 @@ jobs:
           export CXX="ccache $TC/bin/${{ matrix.target }}${{ env.MIN_API }}-clang++"
           # Disable debug symbols (-g0) on intermediate objects to save GBs of disk I/O and RAM
           export CFLAGS="$CFLAGS -g0"
-          export CXXFLAGS="$CXXFLAGS -g0 -static-libstdc++"
+          export CXXFLAGS="$CXXFLAGS -g0"
           # Static-link libc++ -> node stays a standalone binary with no
           # libc++_shared.so runtime dependency. Whether this actually takes
           # effect depends on gyp's make-generator propagating LDFLAGS.target
@@ -1467,6 +1470,8 @@ jobs:
           # which then overwrites any host_arch set in GYP_DEFINES.
           # Therefore CC_host MUST carry -m32 for the armeabi-v7a leg.
           if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
+            # Fail fast if 32-bit host multilib compiler/linker is unusable
+            echo "int main(void){return 0;}" | gcc -m32 -x c - -o /tmp/test_m32 && rm -f /tmp/test_m32
             export CC_host="ccache gcc -m32"
             export CXX_host="ccache g++ -m32"
             export CFLAGS_host="-m32 -g0"
@@ -1486,6 +1491,10 @@ jobs:
 
           # android_ndk_path is REQUIRED (node.gyp fails without it)
           export GYP_DEFINES="OS=android host_os=linux target_arch=${{ matrix.dest_cpu }} v8_target_arch=${{ matrix.dest_cpu }} android_target_arch=${{ matrix.dest_cpu }} android_ndk_path=${ANDROID_NDK_HOME} host_arch=$HOST_ARCH_GYP v8_host_arch=$HOST_ARCH_GYP"
+          if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
+            # Match Android armeabi-v7a ABI baseline (softfp + VFPv3-D16)
+            export GYP_DEFINES="$GYP_DEFINES arm_version=7 arm_float_abi=softfp arm_fpu=vfpv3-d16"
+          fi
 
           # LAST-RESORT FALLBACK (only if trap-handler.h.patch above does not clear
           # the mksnapshot link error — e.g. the patch went stale for this Node
@@ -1504,7 +1513,10 @@ jobs:
           # previously depended on the dynamic symbol table of libnode.so.
           # -Wl,--gc-sections and -ffunction-sections/-fdata-sections eliminate
           # unused code and unreferenced ICU data tables, optimizing binary size.
-          export LDFLAGS="$LDFLAGS -Wl,-z,max-page-size=16384 -Wl,--gc-sections -rdynamic -Wl,--export-dynamic"
+          # -rdynamic exports V8/Node symbols for native addons (alias of --export-dynamic).
+          # --icf=safe folds identical code safely, --as-needed drops unused DT_NEEDED libs,
+          # and -z,relro/-z,now hardens GOT/PLT for long-running 24/7 processes.
+          export LDFLAGS="$LDFLAGS -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -rdynamic"
           export CFLAGS="$CFLAGS -ffunction-sections -fdata-sections"
           export CXXFLAGS="$CXXFLAGS -ffunction-sections -fdata-sections"
 
@@ -1513,11 +1525,21 @@ jobs:
             speed)
               EXTRA_FLAGS="--enable-lto"
               mkdir -p "$HOME/.cache/thinlto"
-              export LDFLAGS="$LDFLAGS -Wl,--thinlto-cache-dir=$HOME/.cache/thinlto -Wl,--thinlto-jobs=2"
+              if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
+                THINLTO_JOBS=1
+              else
+                THINLTO_JOBS=2
+              fi
+              export LDFLAGS="$LDFLAGS -Wl,--thinlto-cache-dir=$HOME/.cache/thinlto -Wl,--thinlto-jobs=$THINLTO_JOBS"
               ;;
             fat-lto)
               EXTRA_FLAGS="--enable-lto"
-              export LDFLAGS="$LDFLAGS -Wl,--lto-partitions=$(nproc)"
+              if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
+                LTO_PARTS=2
+              else
+                LTO_PARTS="$(nproc)"
+              fi
+              export LDFLAGS="$LDFLAGS -Wl,--lto-partitions=$LTO_PARTS"
               ;;
             size)
               EXTRA_FLAGS="--v8-lite-mode"
@@ -1561,10 +1583,14 @@ jobs:
           # has run clean at least once end-to-end on CI.
           # OpenSSL hardware ASM acceleration enabled for arm64-v8a (provides 2x-5x crypto perf boost).
           # Left as --openssl-no-asm for 32-bit arm where asm toolchains can be fragile.
+          ARM_ABI_FLAGS=""
           if [ "${{ matrix.dest_cpu }}" = "arm64" ]; then
             OPENSSL_ASM_FLAG=""
           else
             OPENSSL_ASM_FLAG="--openssl-no-asm"
+            ARM_ABI_FLAGS="--with-arm-float-abi=softfp --with-arm-fpu=vfpv3-d16"
+            # 32-bit ARMv7 can require -latomic for 64-bit __atomic_*_8 builtins
+            export LDFLAGS="$LDFLAGS -latomic"
           fi
 
           # --without-corepack was removed in Node.js v26.x
@@ -1592,6 +1618,7 @@ jobs:
             $SHARED_FLAG \
             $NODEEXTRA \
             $OPENSSL_ASM_FLAG \
+            $ARM_ABI_FLAGS \
             $EXTRA_FLAGS
 
           # LINK.host/AR.host overrides are belt-and-braces (gyp leaves LINK.host empty
@@ -1606,6 +1633,10 @@ jobs:
             make -C out -j"$(nproc)" BUILDTYPE=Release node CC.host="ccache gcc -m32" CXX.host="ccache g++ -m32" LINK.host="g++ -m32" AR.host=ar
           else
             make -C out -j"$(nproc)" BUILDTYPE=Release node CC.host="ccache gcc" CXX.host="ccache g++" LINK.host="g++" AR.host=ar
+          fi
+
+          if [ -d "$HOME/.cache/thinlto" ]; then
+            find "$HOME/.cache/thinlto" -type f -mtime +7 -delete 2>/dev/null || true
           fi
 
           echo "---- ccache stats (${{ matrix.abi }}) ----"
@@ -1864,19 +1895,52 @@ jobs:
           major_match = re.search(r'v?(\d+)', version_choice)
           major = major_match.group(1) if major_match else '26'
 
-          if channel == "prerelease":
-              node_ref = f"v{major}.x"
-          else:
-              cmd = ["git", "ls-remote", "--tags", "--sort=v:refname", "https://github.com/nodejs/node.git", f"v{major}.*"]
+          def branch_exists(branch):
               try:
-                  out = subprocess.check_output(cmd, text=True)
-                  tags = [p[1].replace("refs/tags/", "") for p in [l.split() for l in out.strip().split("\n") if l] if len(p) == 2 and not p[1].endswith("^{}") and re.match(rf'^v{major}\.\d+\.\d+$', p[1].replace("refs/tags/", ""))]
-                  node_ref = tags[-1] if tags else f"v{major}.x"
+                  out = subprocess.check_output(
+                      ["git", "ls-remote", "--heads", "https://github.com/nodejs/node.git", branch],
+                      text=True,
+                  )
+                  return bool(out.strip())
               except Exception:
+                  return False
+
+          def list_matching_tags(pattern):
+              out = subprocess.check_output(
+                  ["git", "ls-remote", "--tags", "--sort=v:refname", "https://github.com/nodejs/node.git", f"v{major}.*"],
+                  text=True,
+              )
+              return [
+                  p[1].replace("refs/tags/", "")
+                  for p in [l.split() for l in out.strip().split("\n") if l]
+                  if len(p) == 2 and not p[1].endswith("^{}") and re.match(pattern, p[1].replace("refs/tags/", ""))
+              ]
+
+          if channel == "prerelease":
+              if branch_exists(f"v{major}.x"):
                   node_ref = f"v{major}.x"
+              else:
+                  try:
+                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
+                  except Exception:
+                      alpha_tags = []
+                  node_ref = alpha_tags[-1] if alpha_tags else "main"
+          else:
+              try:
+                  tags = list_matching_tags(rf'^v{major}\.\d+\.\d+$')
+                  if tags:
+                      node_ref = tags[-1]
+                  else:
+                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
+                      node_ref = alpha_tags[-1] if alpha_tags else (f"v{major}.x" if branch_exists(f"v{major}.x") else "main")
+              except Exception:
+                  node_ref = f"v{major}.x" if branch_exists(f"v{major}.x") else "main"
 
           clean_name = re.sub(r'^lib', '', lib_name_raw)
           clean_name = re.sub(r'\.so$', '', clean_name)
+          if not re.match(r'^[A-Za-z0-9_-]+$', clean_name):
+              print(f"::error::Invalid lib_name '{clean_name}'")
+              raise SystemExit(1)
 
           gh_ref = os.environ.get('GITHUB_REF', '')
           run_number = os.environ.get('GITHUB_RUN_NUMBER', '0')
@@ -1940,12 +2004,12 @@ jobs:
       # scratch.
       - name: Parse resolved Node.js version from artifact folder names
         run: |
-          SAMPLE="$(ls dist | grep -m1 -E "^${LIB_NAME}-v[0-9]+\.[0-9]+\.[0-9]+(-dev)?-android-" || true)"
+          SAMPLE="$(ls dist | grep -m1 -E "^${LIB_NAME}-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?-android-" || true)"
           if [ -z "$SAMPLE" ]; then
             echo "::warning::no artifact folder name matched the expected version pattern — falling back to NODE_REF for release notes"
             echo "RESOLVED_NODE_VERSION=${NODE_REF}" >> "$GITHUB_ENV"
           else
-            VERSION="$(echo "$SAMPLE" | sed -E "s/^${LIB_NAME}-v([0-9]+\.[0-9]+\.[0-9]+(-dev)?)-android-.*/\1/")"
+            VERSION="$(echo "$SAMPLE" | sed -E "s/^${LIB_NAME}-v([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?)-android-.*/\1/")"
             echo "RESOLVED_NODE_VERSION=${VERSION}" >> "$GITHUB_ENV"
             echo "Resolved Node.js version from artifact: $VERSION"
           fi
@@ -2064,4 +2128,13 @@ jobs:
               between arm64-v8a and armeabi-v7a, so mixing them produces a
               wrong native-addon build. (Bundled OpenSSL/zlib headers are
               not included.)
+
+            **24/7 Android runtime tips**
+            - Bound V8 heap explicitly to match device RAM, for example:
+              `./node --max-old-space-size=512 app.js` (add `--optimize-for-size`
+              on devices with <= 3 GB RAM).
+            - On Android 11+, Bionic's Scudo allocator retains freed memory
+              briefly for UAF safety, so RSS may appear elevated before
+              settling. Diagnose actual JS/addon leaks with `--inspect` Heap
+              Snapshots or `process.memoryUsage()`.
           files: release-assets/*
