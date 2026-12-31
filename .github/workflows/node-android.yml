@@ -43,9 +43,17 @@ on:
           - 'speed'       # + ThinLTO: faster, much longer build
           - 'fat-lto'     # + Fat/Full LTO: monolithic whole-program optimization
           - 'size'        # + v8-lite-mode: lower RAM, slower JS/crypto
+      intl:
+        description: 'Intl (ICU) mode'
+        type: choice
+        default: 'small-icu'
+        options:
+          - 'small-icu'   # Default: built-in English/common Intl data
+          - 'none'        # Smallest binary & lowest RAM (no Intl)
+          - 'full-icu'    # Full ICU data (largest binary)
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.release_channel || 'stable' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.profile || 'balanced' }}-${{ inputs.lib_name || 'node' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.release_channel || 'stable' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.profile || 'balanced' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.lib_name || 'node' }}
   cancel-in-progress: true
 
 env:
@@ -98,57 +106,17 @@ env:
   ANDROID_PLATFORM: 'android-24'
 
 jobs:
-  build:
-    name: android-${{ matrix.abi }}
-    # UPDATED 2026-07-20: bumped from ubuntu-22.04. V8's current C++20 usage
-    # now requires GCC 13.2+ — nodejs/node#62555 states this explicitly
-    # ("V8 can no longer be compiled with GCC 12"). ubuntu-22.04's default
-    # g++ is 11.4, which is exactly what CC_host/CXX_host below resolve to,
-    # so this was silently broken rather than merely outdated. Confirmed on
-    # two independent V8 files/symbols so far: the Turboshaft CRTP patch
-    # target (builtins-number-tsa.cc / AssemblerOpInterface) further down in
-    # this file, and — verified directly, not assumed — the
-    # "value of 'kArmv6' is not usable in a constant expression" /
-    # "was not declared 'constexpr'" failure in
-    # codegen/arm/assembler-arm.cc on the armeabi-v7a host-tools leg
-    # (obj.host/v8_base_without_compiler; mksnapshot needs a host-built copy
-    # of the target arch's Assembler). Reproduced that exact pattern
-    # (constexpr fn reading a non-constexpr static-const class-type global)
-    # against g++-11/-12/-13 directly: 11 and 12 both hard-error on the bare
-    # declaration regardless of whether it's ever actually const-evaluated;
-    # 13 demotes it to a non-fatal -Winvalid-constexpr warning, which is
-    # sufficient here since V8 only calls CpuFeaturesFromCompiler() at plain
-    # runtime (CpuFeatures::ProbeImpl), never in a forced constant-expression
-    # context. ubuntu-24.04 ships GCC 13.2 as default gcc/g++, so
-    # CC_host/CXX_host and the CC.host/CXX.host/LINK.host make overrides
-    # need no other changes, and gcc-multilib/g++-multilib for the
-    # armeabi-v7a leg exist on 24.04 too.
-    # Upgraded to ubuntu-26.04 (GA 26.04.1 LTS, default g++ 15.2.0; g++-13/14 also preinstalled).
+  prepare:
+    name: Resolve build ref & release tag
     runs-on: ubuntu-26.04
-    timeout-minutes: 360
-    # armeabi-v7a is best-effort: upstream V8 cross-build for 32-bit targets on
-    # x64 hosts has open bugs (nodejs/node#58975). Never let it block arm64.
-    continue-on-error: ${{ matrix.experimental || false }}
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a            # 64-bit ARM — verified working
-            dest_cpu: arm64
-            target: aarch64-linux-android
-          - abi: armeabi-v7a          # 32-bit ARM — experimental
-            dest_cpu: arm
-            target: armv7a-linux-androideabi
-            experimental: true
-
+    outputs:
+      node_ref: ${{ steps.resolve.outputs.node_ref }}
+      release_channel: ${{ steps.resolve.outputs.release_channel }}
+      lib_name: ${{ steps.resolve.outputs.lib_name }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
     steps:
-      # ---------- 0. Resolve inputs ----------
-      # SECURITY: lib_name is a free-text workflow_dispatch input.
-      # Read it through env: variables (resolved before the shell runs) instead of
-      # ${{ }} inline interpolation to prevent shell-metacharacter injection.
       - name: Resolve inputs
+        id: resolve
         env:
           NODE_VERSION_CHOICE: ${{ inputs.node_version || 'v26.x' }}
           RELEASE_CHANNEL_CHOICE: ${{ inputs.release_channel || 'stable' }}
@@ -238,17 +206,78 @@ jobs:
               print(f"::error::Invalid lib_name '{clean_name}'")
               raise SystemExit(1)
 
-          gh_env = os.environ['GITHUB_ENV']
-          with open(gh_env, 'a') as f:
-              f.write(f"NODE_REF={node_ref}\n")
-              f.write(f"RELEASE_CHANNEL={channel}\n")
-              f.write(f"LIB_NAME={clean_name}\n")
+          gh_ref = os.environ.get('GITHUB_REF', '')
+          run_number = os.environ.get('GITHUB_RUN_NUMBER', '0')
+          if gh_ref.startswith('refs/tags/'):
+              release_tag = gh_ref.replace('refs/tags/', '')
+          else:
+              safe_ref = re.sub(r'[^A-Za-z0-9_.-]', '-', node_ref)
+              release_tag = f"{clean_name}-android-{safe_ref}-run{run_number}"
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"node_ref={node_ref}\n")
+              f.write(f"release_channel={channel}\n")
+              f.write(f"lib_name={clean_name}\n")
+              f.write(f"release_tag={release_tag}\n")
 
           print(f"Configured NODE_REF:        {node_ref}")
           print(f"Configured RELEASE_CHANNEL: {channel}")
           print(f"Configured LIB_NAME:        {clean_name}")
+          print(f"Configured RELEASE_TAG:     {release_tag}")
           PYEOF
 
+  build:
+    name: android-${{ matrix.abi }}
+    needs: prepare
+    env:
+      NODE_REF: ${{ needs.prepare.outputs.node_ref }}
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
+      LIB_NAME: ${{ needs.prepare.outputs.lib_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    # UPDATED 2026-07-20: bumped from ubuntu-22.04. V8's current C++20 usage
+    # now requires GCC 13.2+ — nodejs/node#62555 states this explicitly
+    # ("V8 can no longer be compiled with GCC 12"). ubuntu-22.04's default
+    # g++ is 11.4, which is exactly what CC_host/CXX_host below resolve to,
+    # so this was silently broken rather than merely outdated. Confirmed on
+    # two independent V8 files/symbols so far: the Turboshaft CRTP patch
+    # target (builtins-number-tsa.cc / AssemblerOpInterface) further down in
+    # this file, and — verified directly, not assumed — the
+    # "value of 'kArmv6' is not usable in a constant expression" /
+    # "was not declared 'constexpr'" failure in
+    # codegen/arm/assembler-arm.cc on the armeabi-v7a host-tools leg
+    # (obj.host/v8_base_without_compiler; mksnapshot needs a host-built copy
+    # of the target arch's Assembler). Reproduced that exact pattern
+    # (constexpr fn reading a non-constexpr static-const class-type global)
+    # against g++-11/-12/-13 directly: 11 and 12 both hard-error on the bare
+    # declaration regardless of whether it's ever actually const-evaluated;
+    # 13 demotes it to a non-fatal -Winvalid-constexpr warning, which is
+    # sufficient here since V8 only calls CpuFeaturesFromCompiler() at plain
+    # runtime (CpuFeatures::ProbeImpl), never in a forced constant-expression
+    # context. ubuntu-24.04 ships GCC 13.2 as default gcc/g++, so
+    # CC_host/CXX_host and the CC.host/CXX.host/LINK.host make overrides
+    # need no other changes, and gcc-multilib/g++-multilib for the
+    # armeabi-v7a leg exist on 24.04 too.
+    # Upgraded to ubuntu-26.04 (GA 26.04.1 LTS, default g++ 15.2.0; g++-13/14 also preinstalled).
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    # armeabi-v7a is best-effort: upstream V8 cross-build for 32-bit targets on
+    # x64 hosts has open bugs (nodejs/node#58975). Never let it block arm64.
+    continue-on-error: ${{ matrix.experimental || false }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a            # 64-bit ARM — verified working
+            dest_cpu: arm64
+            target: aarch64-linux-android
+          - abi: armeabi-v7a          # 32-bit ARM — experimental
+            dest_cpu: arm
+            target: armv7a-linux-androideabi
+            experimental: true
+
+    steps:
       # ---------- 0b. Virtual memory & swap ----------
       # Node.js and V8 whole-program LTO requires 16GB+ peak memory during the final link.
       # Hosted runners have only 7 GB RAM; free disk space and allocate a 16 GB swapfile.
@@ -311,7 +340,7 @@ jobs:
           path: |
             ${{ env.CCACHE_DIR }}
             ~/.cache/thinlto
-          key: ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.release_channel || 'stable' }}-${{ github.run_id }}
+          key: ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.release_channel || 'stable' }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.release_channel || 'stable' }}-
             ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-
@@ -325,7 +354,7 @@ jobs:
           python3 -c "import sys; v=sys.version_info; assert v>=(3,10), f'need Python>=3.10, got {v}'"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3 g++ make ninja-build git ca-certificates ccache
+            python3 g++ make ninja-build git ca-certificates ccache time
 
       - name: Install 32-bit multilib (armeabi-v7a only)
         if: matrix.dest_cpu == 'arm'
@@ -1617,7 +1646,7 @@ jobs:
             --cross-compiling \
             --dest-os=android \
             --dest-cpu=${{ matrix.dest_cpu }} \
-            --with-intl=small-icu \
+            --with-intl=${{ inputs.intl || 'small-icu' }} \
             --without-npm \
             $SHARED_FLAG \
             $NODEEXTRA \
@@ -1633,10 +1662,24 @@ jobs:
           # For arm target, host tools MUST be compiled with -m32 so that
           # configure.py detects host_arch=ia32 and v8.gyp selects
           # ia32/push_registers_asm.cc instead of the x64 version.
+          BUILD_JOBS="$(nproc)"
+          PROFILE_VAL="${{ inputs.profile || 'balanced' }}"
+          if [ "${{ matrix.dest_cpu }}" = "arm" ] || [ "$PROFILE_VAL" = "fat-lto" ]; then
+            if [ "$BUILD_JOBS" -gt 2 ]; then
+              BUILD_JOBS=2
+            fi
+          fi
+          echo "Using parallel make jobs: -j${BUILD_JOBS} (abi=${{ matrix.abi }}, profile=${PROFILE_VAL})"
+
+          TIME_CMD=""
+          if [ -x /usr/bin/time ]; then
+            TIME_CMD="/usr/bin/time -v"
+          fi
+
           if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
-            make -C out -j"$(nproc)" BUILDTYPE=Release node CC.host="ccache gcc -m32" CXX.host="ccache g++ -m32" LINK.host="g++ -m32" AR.host=ar
+            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc -m32" CXX.host="ccache g++ -m32" LINK.host="g++ -m32" AR.host=ar
           else
-            make -C out -j"$(nproc)" BUILDTYPE=Release node CC.host="ccache gcc" CXX.host="ccache g++" LINK.host="g++" AR.host=ar
+            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc" CXX.host="ccache g++" LINK.host="g++" AR.host=ar
           fi
 
           if [ -d "$HOME/.cache/thinlto" ]; then
@@ -1645,6 +1688,14 @@ jobs:
 
           echo "---- ccache stats (${{ matrix.abi }}) ----"
           ccache -s
+
+      - name: Report memory & swap usage (${{ matrix.abi }})
+        if: always()
+        run: |
+          echo "---- Final Memory / Swap ----"
+          free -h || true
+          echo "---- Disk Usage ----"
+          df -h / || true
 
       # ---------- 5. Rename, strip, verify, bundle libc++_shared.so ----------
       # `node` stays a fully static, standalone binary — it must never
@@ -1722,7 +1773,7 @@ jobs:
             fi
           fi
 
-          # ---- Verify ELF hash table is intact ----
+          # ---- Verify ELF hash table, 16 KB alignment, and RELRO/BIND_NOW hardening ----
           TARGET_ELF="node"
           if [ "$BUILD_MODE" = "shared" ]; then TARGET_ELF="lib${LIB_NAME}.so"; fi
           READELF_OUT="$("$TC/bin/llvm-readelf" -d "$TARGET_ELF" 2>&1)"
@@ -1731,6 +1782,41 @@ jobs:
             echo "$READELF_OUT"
             exit 1
           fi
+
+          echo "---- Checking 16 KB LOAD segment alignment ($TARGET_ELF) ----"
+          LOAD_PHDRS="$("$TC/bin/llvm-readelf" -l "$TARGET_ELF" | awk '/^[[:space:]]*LOAD/{print}')"
+          echo "$LOAD_PHDRS"
+          if ! echo "$LOAD_PHDRS" | grep -q '0x4000'; then
+            echo "::error::'$TARGET_ELF' does not appear to have 16 KB (0x4000) LOAD segment alignment."
+            exit 1
+          fi
+
+          echo "---- Checking RELRO / BIND_NOW hardening ($TARGET_ELF) ----"
+          if ! "$TC/bin/llvm-readelf" -l "$TARGET_ELF" | grep -q 'GNU_RELRO'; then
+            echo "::warning::GNU_RELRO program header not found in '$TARGET_ELF'"
+          fi
+          if ! echo "$READELF_OUT" | grep -qE 'BIND_NOW|\(FLAGS\).*NOW'; then
+            echo "::warning::BIND_NOW not found in '$TARGET_ELF'"
+          fi
+
+          echo "---- Checking DT_NEEDED entries ($TARGET_ELF) ----"
+          ALL_NEEDED="$(echo "$READELF_OUT" | awk -F'[][]' '/NEEDED/{print $2}')"
+          echo "$ALL_NEEDED"
+          for lib in $ALL_NEEDED; do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libz.so)
+                ;;
+              libc++_shared.so)
+                if [ "$BUILD_MODE" != "shared" ]; then
+                  echo "::error::Standalone '$TARGET_ELF' must not depend on $lib"
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "::warning::Unexpected DT_NEEDED library in '$TARGET_ELF': $lib"
+                ;;
+            esac
+          done
 
           # ---- Bundle libc++_shared.so alongside (node does not link against it) ----
           case "${{ matrix.dest_cpu }}" in
@@ -1855,6 +1941,17 @@ jobs:
           retention-days: 14
 
 
+      - name: Upload debug diagnostics on failure (${{ matrix.abi }})
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-${{ matrix.abi }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.profile || 'balanced' }}-${{ github.run_id }}
+          path: |
+            node/config.gypi
+            node/out/Release/config.gypi
+          if-no-files-found: ignore
+          retention-days: 3
+
   # ---------- Release ----------
   # Single job, runs once after all matrix legs finish (armeabi-v7a's
   # continue-on-error keeps this from being blocked by that experimental
@@ -1867,102 +1964,17 @@ jobs:
   # own commit-based changelog generation.
   release:
     name: Create GitHub Release
-    needs: build
-    if: "!cancelled() && !contains(needs.build.result, 'cancelled') && needs.build.result != 'cancelled'"
+    needs: [prepare, build]
+    if: "!cancelled() && needs.prepare.result == 'success' && needs.build.result != 'cancelled'"
     runs-on: ubuntu-26.04
     permissions:
       contents: write
+    env:
+      NODE_REF: ${{ needs.prepare.outputs.node_ref }}
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
+      LIB_NAME: ${{ needs.prepare.outputs.lib_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
     steps:
-      # Re-derive NODE_REF/LIB_NAME here rather than plumbing them out of
-      # the matrix `build` job: GITHUB_ENV set inside a job's steps is not
-      # visible to other jobs, and matrix job `outputs:` only reliably
-      # expose whichever matrix leg's write happens to finish last — for
-      # values that are identical across every leg (as these are; they come
-      # from workflow_dispatch inputs shared by the whole matrix, not from
-      # anything ABI-specific), redoing this ~10-line normalization here is
-      # simpler and unambiguous than relying on that ordering behavior.
-      - name: Resolve inputs
-        env:
-          NODE_VERSION_CHOICE: ${{ inputs.node_version || 'v26.x' }}
-          RELEASE_CHANNEL_CHOICE: ${{ inputs.release_channel || 'stable' }}
-          LIB_NAME_RAW: ${{ inputs.lib_name || 'node' }}
-        run: |
-          python3 - <<'PYEOF'
-          import subprocess
-          import re
-          import os
-
-          version_choice = os.environ.get('NODE_VERSION_CHOICE', 'v26.x')
-          channel = os.environ.get('RELEASE_CHANNEL_CHOICE', 'stable')
-          lib_name_raw = os.environ.get('LIB_NAME_RAW', 'node')
-
-          major_match = re.search(r'v?(\d+)', version_choice)
-          major = major_match.group(1) if major_match else '26'
-
-          def branch_exists(branch):
-              try:
-                  out = subprocess.check_output(
-                      ["git", "ls-remote", "--heads", "https://github.com/nodejs/node.git", branch],
-                      text=True,
-                  )
-                  return bool(out.strip())
-              except Exception:
-                  return False
-
-          def list_matching_tags(pattern):
-              out = subprocess.check_output(
-                  ["git", "ls-remote", "--tags", "--sort=v:refname", "https://github.com/nodejs/node.git", f"v{major}.*"],
-                  text=True,
-              )
-              return [
-                  p[1].replace("refs/tags/", "")
-                  for p in [l.split() for l in out.strip().split("\n") if l]
-                  if len(p) == 2 and not p[1].endswith("^{}") and re.match(pattern, p[1].replace("refs/tags/", ""))
-              ]
-
-          if channel == "prerelease":
-              if branch_exists(f"v{major}.x"):
-                  node_ref = f"v{major}.x"
-              else:
-                  try:
-                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
-                  except Exception:
-                      alpha_tags = []
-                  node_ref = alpha_tags[-1] if alpha_tags else "main"
-          else:
-              try:
-                  tags = list_matching_tags(rf'^v{major}\.\d+\.\d+$')
-                  if tags:
-                      node_ref = tags[-1]
-                  else:
-                      alpha_tags = list_matching_tags(rf'^v{major}\.\d+\.\d+-(alpha|beta|rc)\.[0-9.]+$')
-                      node_ref = alpha_tags[-1] if alpha_tags else (f"v{major}.x" if branch_exists(f"v{major}.x") else "main")
-              except Exception:
-                  node_ref = f"v{major}.x" if branch_exists(f"v{major}.x") else "main"
-
-          clean_name = re.sub(r'^lib', '', lib_name_raw)
-          clean_name = re.sub(r'\.so$', '', clean_name)
-          if not re.match(r'^[A-Za-z0-9_-]+$', clean_name):
-              print(f"::error::Invalid lib_name '{clean_name}'")
-              raise SystemExit(1)
-
-          gh_ref = os.environ.get('GITHUB_REF', '')
-          run_number = os.environ.get('GITHUB_RUN_NUMBER', '0')
-
-          if gh_ref.startswith('refs/tags/'):
-              release_tag = gh_ref.replace('refs/tags/', '')
-          else:
-              safe_ref = re.sub(r'[^A-Za-z0-9_.-]', '-', node_ref)
-              release_tag = f"{clean_name}-android-{safe_ref}-run{run_number}"
-
-          gh_env = os.environ['GITHUB_ENV']
-          with open(gh_env, 'a') as f:
-              f.write(f"NODE_REF={node_ref}\n")
-              f.write(f"RELEASE_CHANNEL={channel}\n")
-              f.write(f"LIB_NAME={clean_name}\n")
-              f.write(f"RELEASE_TAG={release_tag}\n")
-          PYEOF
-
       # merge-multiple: false (the default) is required now, not just safer.
       # Previously this was `true`, on the theory that flattening
       # binary/libc++/headers artifacts into one shared dist/ directory
@@ -2095,6 +2107,7 @@ jobs:
             | Artifact label | `${{ env.LIB_NAME }}` |
             | Build mode | `${{ inputs.build_mode || 'standalone' }}` |
             | Build profile | `${{ inputs.profile || 'balanced' }}` |
+            | Intl (ICU) | `${{ inputs.intl || 'small-icu' }}` |
             | NDK version | `${{ env.NDK_VERSION }}` |
             | Trigger | `${{ github.event_name }}` |
             | Commit | `${{ github.sha }}` |
