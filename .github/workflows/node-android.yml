@@ -45,7 +45,7 @@ on:
           - 'size'        # + v8-lite-mode: lower RAM, slower JS/crypto
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.release_channel || 'stable' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.profile || 'balanced' }}-${{ inputs.lib_name || 'node' }}
   cancel-in-progress: true
 
 env:
@@ -90,7 +90,10 @@ env:
   # r29 explicitly, and the `-Wl,-z,max-page-size=16384` linker flag (section
   # 4) already covers r28+'s 16 KB page-size default, so neither should need
   # further changes for this bump.
-  NDK_VERSION: 'r29'
+  # UPDATED 2026-12-31: bumped r29 -> r30 (2026 LTS, 30.0.16248370, clang-r574158c / Clang 21.0.0).
+  # Key fixes for this workflow: LTO nested-exception segfault (Issue 2073),
+  # ARM -O3 compiler hang (Issue 2215), and AArch64 defaulted == crash (Issue 2226).
+  NDK_VERSION: 'r30'
   MIN_API: '24'                # Node v24+ requires API 24+ (Android 7.0). Do NOT set below 24.
   ANDROID_PLATFORM: 'android-24'
 
@@ -120,7 +123,8 @@ jobs:
     # CC_host/CXX_host and the CC.host/CXX.host/LINK.host make overrides
     # need no other changes, and gcc-multilib/g++-multilib for the
     # armeabi-v7a leg exist on 24.04 too.
-    runs-on: ubuntu-24.04
+    # Upgraded to ubuntu-26.04 (GA 26.04.1 LTS, default g++ 15.2.0; g++-13/14 also preinstalled).
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
     # armeabi-v7a is best-effort: upstream V8 cross-build for 32-bit targets on
     # x64 hosts has open bugs (nodejs/node#58975). Never let it block arm64.
@@ -264,7 +268,7 @@ jobs:
           free -h
           df -h /
 
-      # ---------- 1. Android NDK (r29) ----------
+      # ---------- 1. Android NDK (r30 LTS) ----------
       # Switched from a manual curl+unzip to nttld/setup-ndk to match the
       # v24-only workflow this was diffed against. The manual download step
       # this replaces existed only because r26d was being force-installed
@@ -744,7 +748,7 @@ jobs:
                       "            'cflags': [ '-mbranch-protection=standard' ],\n"
                       "          }],")
           if bp_block in s:
-              s = s.replace(bp_block, "          # removed for Android (NDK r29 doesn't support this)")
+              s = s.replace(bp_block, "          # removed for Android (NDK r30 doesn't support this)")
               v8_tc.write_text(s); print("patched toolchain.gypi (removed branch-protection)")
           else:
               print("::warning::branch-protection block not found")
@@ -1865,7 +1869,7 @@ jobs:
     name: Create GitHub Release
     needs: build
     if: "!cancelled() && !contains(needs.build.result, 'cancelled') && needs.build.result != 'cancelled'"
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
