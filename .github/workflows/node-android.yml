@@ -51,9 +51,13 @@ on:
           - 'small-icu'   # Default: built-in English/common Intl data
           - 'none'        # Smallest binary & lowest RAM (no Intl)
           - 'full-icu'    # Full ICU data (largest binary)
+      pointer_compression:
+        description: 'V8 pointer compression (arm64-v8a only, saves ~30-45% heap RAM, 4 GB heap cap, breaks addon ABI)'
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.release_channel || 'stable' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.profile || 'balanced' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.lib_name || 'node' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.node_version || 'v26.x' }}-${{ inputs.release_channel || 'stable' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.profile || 'balanced' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.pointer_compression && 'pc' || 'std' }}-${{ inputs.lib_name || 'node' }}
   cancel-in-progress: true
 
 env:
@@ -346,9 +350,9 @@ jobs:
           path: |
             ${{ env.CCACHE_DIR }}
             ~/.cache/thinlto
-          key: ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.release_channel || 'stable' }}-${{ github.run_id }}
+          key: ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.pointer_compression && 'pc' || 'std' }}-${{ inputs.release_channel || 'stable' }}-${{ github.run_id }}
           restore-keys: |
-            ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.release_channel || 'stable' }}-
+            ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-${{ inputs.intl || 'small-icu' }}-${{ inputs.pointer_compression && 'pc' || 'std' }}-${{ inputs.release_channel || 'stable' }}-
             ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-${{ inputs.build_mode || 'standalone' }}-
             ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-${{ inputs.profile || 'balanced' }}-
             ccache-${{ matrix.abi }}-${{ env.NODE_REF }}-
@@ -1673,6 +1677,24 @@ jobs:
             NODEEXTRA="$NODEEXTRA --v8-disable-temporal-support"
           fi
 
+          # Strip V8 debug object-printing helpers (zero runtime perf impact)
+          if ./configure --help 2>&1 | grep -q v8-disable-object-print; then
+            NODEEXTRA="$NODEEXTRA --v8-disable-object-print"
+          fi
+
+          # Compress V8 startup snapshot to reduce binary size & snapshot memory
+          if ./configure --help 2>&1 | grep -q v8-enable-snapshot-compression; then
+            NODEEXTRA="$NODEEXTRA --v8-enable-snapshot-compression"
+          fi
+
+          # Optional V8 pointer compression (arm64-v8a only: ~30-45% lower heap RAM,
+          # 4 GB max heap per isolate cage, breaks prebuilt native addon ABI)
+          if [ "${{ inputs.pointer_compression }}" = "true" ] && [ "${{ matrix.dest_cpu }}" = "arm64" ]; then
+            if ./configure --help 2>&1 | grep -q experimental-enable-pointer-compression; then
+              NODEEXTRA="$NODEEXTRA --experimental-enable-pointer-compression"
+            fi
+          fi
+
           SHARED_FLAG=""
           if [ "${{ inputs.build_mode || 'standalone' }}" = "shared" ]; then
             SHARED_FLAG="--shared"
@@ -2147,6 +2169,7 @@ jobs:
             | Build mode | `${{ inputs.build_mode || 'standalone' }}` |
             | Build profile | `${{ inputs.profile || 'balanced' }}` |
             | Intl (ICU) | `${{ inputs.intl || 'small-icu' }}` |
+            | V8 pointer compression | `${{ inputs.pointer_compression && 'enabled (arm64-v8a, 4 GB heap cap)' || 'disabled' }}` |
             | NDK version | `${{ env.NDK_VERSION }}` |
             | Trigger | `${{ github.event_name }}` |
             | Commit | `${{ github.sha }}` |
@@ -2187,8 +2210,9 @@ jobs:
 
             **24/7 Android runtime tips**
             - Bound V8 heap explicitly to match device RAM, for example:
-              `./node --max-old-space-size=512 app.js` (add `--optimize-for-size`
-              on devices with <= 3 GB RAM).
+              `./node --max-old-space-size=512 --flush-baseline-code app.js`
+              (add `--optimize-for-size` on devices with <= 3 GB RAM if throughput
+              is less critical than footprint).
             - On Android 11+, Bionic's Scudo allocator retains freed memory
               briefly for UAF safety, so RSS may appear elevated before
               settling. Diagnose actual JS/addon leaks with `--inspect` Heap
