@@ -306,16 +306,22 @@ jobs:
       # caching/selection logic is simpler and one less hand-rolled step to
       # keep correct across NDK version bumps.
       - name: Set up Android NDK ${{ env.NDK_VERSION }}
+        id: setup-ndk
         uses: nttld/setup-ndk@v1
         with:
           ndk-version: ${{ env.NDK_VERSION }}
 
       - name: Verify NDK toolchain paths
+        env:
+          SETUP_NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$ANDROID_NDK}" >> "$GITHUB_ENV"
-          TC="${ANDROID_NDK_HOME:-$ANDROID_NDK}/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_DIR="${SETUP_NDK_PATH:-${ANDROID_NDK:-$ANDROID_NDK_HOME}}"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          TC="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
           test -x "$TC/bin/${{ matrix.target }}${{ env.MIN_API }}-clang"
-          echo "NDK OK: ${ANDROID_NDK_HOME:-$ANDROID_NDK}"
+          echo "NDK OK: $NDK_DIR"
+          "$TC/bin/clang++" --version | head -n 1
 
       # ---------- 1b. ccache ----------
       # Everything above this point is seconds; the ~2h this job takes is almost
@@ -1592,11 +1598,7 @@ jobs:
               else
                 THINLTO_JOBS=2
               fi
-              if ./configure --help 2>&1 | grep -q -- '--enable-thin-lto'; then
-                EXTRA_FLAGS="--enable-thin-lto --lto-jobs=$THINLTO_JOBS"
-              else
-                EXTRA_FLAGS="--enable-lto"
-              fi
+              EXTRA_FLAGS="--enable-lto"
               export LDFLAGS="$LDFLAGS -Wl,--thinlto-cache-dir=$HOME/.cache/thinlto -Wl,--thinlto-jobs=$THINLTO_JOBS"
               ;;
             fat-lto)
