@@ -522,9 +522,10 @@ jobs:
                 '  if (req->flags & UV_FS_COPYFILE_FICLONE ||\n'
                 '      req->flags & UV_FS_COPYFILE_FICLONE_FORCE) {')
 
-          patch('test/cctest/test_crypto_clienthello.cc',
-                "    alloc_base = static_cast<uint8_t*>(aligned_alloc(page, 2 * page));",
-                "    CHECK_EQ(posix_memalign(reinterpret_cast<void**>(&alloc_base), page, 2 * page), 0);")
+          if pathlib.Path('test/cctest/test_crypto_clienthello.cc').exists():
+              patch('test/cctest/test_crypto_clienthello.cc',
+                    "    alloc_base = static_cast<uint8_t*>(aligned_alloc(page, 2 * page));",
+                    "    CHECK_EQ(posix_memalign(reinterpret_cast<void**>(&alloc_base), page, 2 * page), 0);")
 
           fc = pathlib.Path('deps/uv/src/unix/fs.c')
           s = fc.read_text()
@@ -599,6 +600,18 @@ jobs:
           patch('deps/v8/src/base/memcopy.h',
                 '    std::atomic_ref<T>(destination[i]).store(value, std::memory_order_relaxed);',
                 '    __atomic_store_n(&destination[i], value, __ATOMIC_RELAXED);')
+
+          # Android NDK libc++ omits std::hardware_destructive_interference_size
+          # on armeabi-v7a (and does not guarantee the macro on all ABIs).
+          patch('deps/v8/src/heap/mutable-page.cc',
+                '  static constexpr size_t kInterferenceSize =\n'
+                '      std::hardware_destructive_interference_size;',
+                '#if defined(__cpp_lib_hardware_interference_size) && !defined(__ANDROID__)\n'
+                '  static constexpr size_t kInterferenceSize =\n'
+                '      std::hardware_destructive_interference_size;\n'
+                '#else\n'
+                '  static constexpr size_t kInterferenceSize = 64;\n'
+                '#endif')
 
           p_wsr = pathlib.Path('deps/v8/src/compiler/turboshaft/wasm-shuffle-reducer.cc')
           if p_wsr.exists():
@@ -1405,7 +1418,7 @@ jobs:
               s = gypi.read_text()
 
               arm_old = 'target_arch=="arm" and OS=="linux"'
-              arm_new = 'target_arch=="arm" and OS in "linux android"'
+              arm_new = 'target_arch=="arm" and OS in ("linux", "android")'
               if arm_old in s:
                   s = s.replace(arm_old, arm_new, 1)
                   print(f"patched {gypi} (arm branch)")
@@ -1413,7 +1426,7 @@ jobs:
                   print(f"::warning::arm branch text not found in {gypi}")
 
               arm64_old = 'target_arch=="arm64" and OS in "linux openharmony"'
-              arm64_new = 'target_arch=="arm64" and OS in "linux openharmony android"'
+              arm64_new = 'target_arch=="arm64" and OS in ("linux", "openharmony", "android")'
               if arm64_old in s:
                   s = s.replace(arm64_old, arm64_new, 1)
                   print(f"patched {gypi} (arm64 branch)")
@@ -1445,9 +1458,9 @@ jobs:
               # ----- Post-patch sanity checks -----
               s = gypi.read_text()
               errors = []
-              if 'OS in "linux android"' not in s:
+              if 'OS in ("linux", "android")' not in s:
                   errors.append("arm branch: expected replacement text missing")
-              if 'OS in "linux openharmony android"' not in s:
+              if 'OS in ("linux", "openharmony", "android")' not in s:
                   errors.append("arm64 branch: expected replacement text missing")
               if 'target_arch=="arm" and OS=="linux"\'' in s:
                   errors.append("arm branch: old unpatched text still present")
@@ -1458,6 +1471,23 @@ jobs:
                       print(f"::warning::PATCH SANITY WARNING: {e}")
               else:
                   print("patch syntax sanity check: OK")
+
+          # Also patch deps/openssl/config/*.h so OPENSSL_LINUX (which excludes
+          # __ANDROID__) does not send Android arm64/arm to the linux-elf fallback.
+          cfg_patched = 0
+          for hdr in sorted(pathlib.Path('deps/openssl/config').glob('*.h')):
+              hs = hdr.read_text()
+              nh = hs.replace(
+                  'defined(OPENSSL_LINUX) && defined(__arm__)',
+                  '(defined(OPENSSL_LINUX) || defined(__ANDROID__)) && defined(__arm__)',
+              ).replace(
+                  'defined(OPENSSL_LINUX) && defined(__aarch64__)',
+                  '(defined(OPENSSL_LINUX) || defined(__ANDROID__)) && defined(__aarch64__)',
+              )
+              if nh != hs:
+                  hdr.write_text(nh)
+                  cfg_patched += 1
+          print(f"patched {cfg_patched} OpenSSL config headers for Android arm/arm64")
           PYEOF
 
       # ---------- 4. Cross-compile ----------
@@ -1556,12 +1586,16 @@ jobs:
           EXTRA_FLAGS=""
           case "${{ inputs.profile || 'balanced' }}" in
             speed)
-              EXTRA_FLAGS="--enable-lto"
               mkdir -p "$HOME/.cache/thinlto"
               if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
                 THINLTO_JOBS=1
               else
                 THINLTO_JOBS=2
+              fi
+              if ./configure --help 2>&1 | grep -q -- '--enable-thin-lto'; then
+                EXTRA_FLAGS="--enable-thin-lto --lto-jobs=$THINLTO_JOBS"
+              else
+                EXTRA_FLAGS="--enable-lto"
               fi
               export LDFLAGS="$LDFLAGS -Wl,--thinlto-cache-dir=$HOME/.cache/thinlto -Wl,--thinlto-jobs=$THINLTO_JOBS"
               ;;
@@ -1677,9 +1711,11 @@ jobs:
           fi
 
           if [ "${{ matrix.dest_cpu }}" = "arm" ]; then
-            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc -m32" CXX.host="ccache g++ -m32" LINK.host="g++ -m32" AR.host=ar
+            set -o pipefail
+            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc -m32" CXX.host="ccache g++ -m32" LINK.host="g++ -m32" AR.host=ar 2>&1 | tee build.log
           else
-            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc" CXX.host="ccache g++" LINK.host="g++" AR.host=ar
+            set -o pipefail
+            $TIME_CMD make -C out -j"${BUILD_JOBS}" BUILDTYPE=Release node CC.host="ccache gcc" CXX.host="ccache g++" LINK.host="g++" AR.host=ar 2>&1 | tee build.log
           fi
 
           if [ -d "$HOME/.cache/thinlto" ]; then
@@ -1949,6 +1985,7 @@ jobs:
           path: |
             node/config.gypi
             node/out/Release/config.gypi
+            node/build.log
           if-no-files-found: ignore
           retention-days: 3
 
